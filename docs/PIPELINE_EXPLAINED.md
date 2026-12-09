@@ -1,90 +1,44 @@
-# Pipeline Explained - Every Step in Detail
+# Jenkins Pipeline Explained
 
-File: `.github/workflows/pipeline.yml`
-
-## Big picture
-
-```
- developer ──push/PR──> GitHub
-                          │
-   ┌──────────────── CI (Continuous Integration) ────────────────┐
-   │ 1 Lint ─> 2 Test (py3.11, py3.12) ┐                          │
-   │        └> 3 Security scan ────────┴─> 4 Docker build        │
-   └──────────────────────────────────────────────────────────────┘
-                          │ only on push to main
-   ┌──────────────── CD (Continuous Delivery) ───────────────────┐
-   │ 5 Publish image to GHCR ─> 6 Deploy to staging + smoke test │
-   └──────────────────────────────────────────────────────────────┘
-```
-
-**CI** = automatically verify every change (does it build, is it clean, do tests pass).
-**CD** = automatically package and deliver a verified change to an environment.
-
-## Section 0 - Triggers, permissions, env
+File: `Jenkinsfile` (Pipeline as Code, stored in Git next to the app).
 
 | Block | Meaning |
 |-------|---------|
-| `on.push.branches: [main]` | Run when code lands on main (CI + CD) |
-| `on.pull_request` | Run when a PR targets main (CI only, safe for review) |
-| `workflow_dispatch` | Adds a manual **Run workflow** button |
-| `permissions` | Gives the auto-generated `GITHUB_TOKEN` only what it needs (principle of least privilege). `packages: write` lets us push to GHCR |
-| `env` | Shared variables (registry host and image name) |
+| `agent any` | Run on any available Jenkins executor |
+| `options` | timestamps in logs, 20 min timeout, no parallel builds, keep last 10 builds |
+| `triggers { pollSCM }` | Jenkins asks GitHub every minute for new commits (this makes it live) |
+| `environment` | Variables: image name with the build number, staging port 5001, production port 5002 |
+| `stages` | Ordered steps. Any failure stops the pipeline (red) |
+| `post` | Runs after the pipeline: success/failure messages, image cleanup |
 
-## Stage 1 - Lint
-- **Why:** Catch syntax errors, unused imports, bad style in seconds, before spending time on tests.
-- **How:** `actions/checkout` downloads code -> `setup-python` installs Python (with pip cache) -> install dev deps -> `flake8 app tests`.
-- **Fails when:** a style/syntax rule is broken (config in `.flake8`).
-- **Fix locally:** `make lint`
+## CI stages
+1. **Checkout**: `checkout scm` downloads the commit that triggered the build.
+2. **Setup Python env**: creates `.venv`, installs dev dependencies.
+3. **Lint** (flake8): style and syntax errors.
+4. **Unit tests** (pytest): results shown in Jenkins (JUnit), coverage must be 80% or more, `coverage.xml` archived as an artifact.
+5. **Security scan** (bandit): insecure code patterns (DevSecOps / shift-left).
+6. **Build Docker image**: tagged with the build number (`cicd-mini:7`) and `latest`. Build number becomes `APP_VERSION`, shown at `/`.
 
-## Stage 2 - Test (matrix)
-- **Why:** Prove behaviour is correct and did not regress.
-- **Matrix strategy:** The same job runs in parallel for Python 3.11 and 3.12 - proves the app works on multiple versions.
-- **Coverage gate:** `--cov-fail-under=80` fails the build if less than 80% of the code is tested.
-- **Artifact:** `coverage.xml` is uploaded and can be downloaded from the run page.
-- **Needs:** `needs: lint` - runs only if lint passed (saves compute).
-- **Fix locally:** `make test`
+## CD stages
+7. **Deploy to staging**: replaces container `cicd-staging`, published on port 5001.
+8. **Smoke test staging**: `docker exec` calls `/health` inside the container, retrying for 30 s.
+9. **Approve production**: `input` step pauses the pipeline until a human clicks Deploy (Continuous *Delivery*; remove it for Continuous *Deployment*).
+10. **Deploy to production**: remembers the running image, deploys the new one on port 5002, smoke tests it, and **rolls back** to the remembered image on failure.
 
-## Stage 3 - Security scan (SAST)
-- **Why:** Find insecure code patterns (hardcoded passwords, unsafe `eval`, etc.) early - this is the "shift-left security" / DevSecOps idea.
-- **Tool:** Bandit scans Python source.
-- **Runs in parallel with Stage 2** (both only need lint).
-- **Fix locally:** `make security`
+## How Jenkins reaches Docker
+`docker-compose.jenkins.yml` mounts `/var/run/docker.sock`. Jenkins runs the Docker CLI, but containers are created by your machine's Docker, so the deployed apps appear on your localhost ports.
 
-## Stage 4 - Docker build
-- **Why:** Prove the application can be packaged. A broken Dockerfile should fail on a PR, not after merge.
-- **`push: false`:** builds only, does not publish.
-- **Layer cache** (`type=gha`): reuses unchanged layers, making builds much faster.
-- **Needs:** `[test, security]` - waits for both.
-- **Dockerfile highlights:** multi-stage build (small image), non-root user (security), `HEALTHCHECK`, build-arg `APP_VERSION`.
-
-## Stage 5 - Publish (CD)
-- **Condition:** `if: github.event_name == 'push' && github.ref == 'refs/heads/main'` - never runs for PRs or other branches.
-- **Login:** `docker/login-action` with the built-in `GITHUB_TOKEN` (no secrets to create).
-- **Lowercase step:** Docker image names must be lowercase, GitHub usernames may not be.
-- **Tags:** `latest` (moving pointer) and `<commit SHA>` (immutable, enables rollback and traceability).
-- **Output:** passes the image name to the next job (`outputs`).
-
-## Stage 6 - Deploy to staging + smoke test (CD)
-- **Environment `staging`:** gives a deployment history in GitHub and supports **required reviewers** (manual approval).
-- **Deploy:** pulls the exact image published in Stage 5 (by commit SHA) and starts it.
-- **Smoke test:** polls `/health` up to 15 times. If it never returns 200 the job fails and prints container logs.
-- **Cleanup:** `if: always()` removes the container even on failure.
-- **Real-world note:** here staging is the runner itself. In production you replace the "Run the published image" step with `ssh` + `docker compose pull && up -d`, or `kubectl set image`, or a cloud deploy action.
-
-## Key concepts used (viva questions)
-
+## Viva concepts
 | Concept | Where |
 |---------|-------|
-| Trigger / event | `on:` |
-| Job, step, runner | `jobs`, `steps`, `runs-on` |
-| Dependency between jobs | `needs` |
-| Matrix build | Stage 2 |
-| Artifact | Stage 2 upload |
-| Caching | pip cache, Docker layer cache |
-| Conditional execution | `if:` in Stage 5 |
-| Secrets | `secrets.GITHUB_TOKEN` |
-| Container registry | GHCR |
-| Immutable tags | commit SHA tag |
-| Environments / approval gates | Stage 6 |
-| Smoke test | Stage 6 |
-| Shift-left security | Stage 3 |
+| Pipeline as Code | Jenkinsfile in Git |
+| Declarative pipeline, stages, steps | `pipeline { stages { } }` |
+| SCM polling (live trigger) | `pollSCM` |
+| Artifacts and test reports | `archiveArtifacts`, `junit` |
+| Quality gate | coverage 80%, lint, bandit |
+| Environments | staging and production |
+| Manual approval gate | `input` |
+| Smoke test | stages 8 and 10 |
+| Rollback | stage 10 catch block |
+| Immutable image tags | build-number tags |
+| Docker-outside-of-Docker | docker.sock mount |

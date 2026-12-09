@@ -1,5 +1,7 @@
 .git
-.github
+Jenkinsfile
+jenkins
+docker-compose*.yml
 __pycache__
 *.pyc
 venv
@@ -8,3 +10,4 @@ tests
 docs
 .pytest_cache
 coverage.xml
+report.xml
