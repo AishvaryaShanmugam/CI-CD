@@ -5,7 +5,7 @@ from flask import Flask, jsonify, render_template, request
 app = Flask(__name__)
 
 APP_VERSION = os.getenv("APP_VERSION", "dev")
-MESSAGE = "Hello from the DevOps CI/CD mini project!"
+MESSAGE = "Hello FRom Devops CI/CD mini project!!"
 
 # In-memory data (kept simple on purpose - the focus is the pipeline, not the database)
 _DISHES = [
